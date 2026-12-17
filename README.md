@@ -70,6 +70,32 @@ Each mode remembers its own strength. Changes last until mpv is closed, unless y
 default* goes back to the original settings. Quality *auto* measures the GPU and picks the best level that keeps up with
 the frame rate. Keys, defaults and more are in [`vsr.conf`](mpv/vsr.conf).
 
+## Is it better than mpv's own scaler?
+
+Clearly at 3x, slightly at 2x, and hardly at 1.5x or less. The test: 16 frames from 8
+scenes of a 1080p web release were scaled down, compressed with x264, and enlarged to
+1080p again by mpv. The scores are VMAF-NEG against the original frames; higher is closer
+to the original.
+
+| | 3x (360p, 500 kbit/s) | 2x (540p, 1 Mbit/s) | 1.5x (720p, 2 Mbit/s) |
+|---|---|---|---|
+| **mpv only** (`ewa_lanczossharp`) | 74.3 | 88.9 | 95.4 |
+| `VSR_Low` | 78.9 | 90.4 | 95.7 |
+| `VSR_High` (default) | 79.4 | 90.9 | 96.0 |
+| `VSR_Ultra` | 79.3 | 91.0 | 96.0 |
+| `HighBitrate_Ultra` | 79.1 | 90.6 | 96.1 |
+| `Streaming_Ultra`, strength 25% | 76.6 | 88.9 | 94.5 |
+| `Streaming_Ultra`, strength 100% | 60.5 | 69.8 | 75.6 |
+| `Denoise_Medium` + `VSR_High` | 73.0 | 88.7 | 94.8 |
+| `Deblur_Medium` + `VSR_High` | 68.0 | 78.2 | 85.0 |
+
+- The level from low to ultra makes little difference.
+- Streaming at full strength and deblur look sharper, but end up further from the original.
+- PSNR and SSIM slightly prefer mpv's scaler at 2x and 1.5x, and are split at 3x.
+- It is one clean source, judged on still frames, so flicker is not covered.
+
+To use VSR only where it helps most, set `min_scale=2` in `vsr.conf`.
+
 ## Performance
 
 RTX 3070, throughput of the whole filter including transfers, in *streaming* mode:
@@ -112,6 +138,8 @@ because mpv recreates its filters on every seek.
 installation.
 
 ## License
+
+The code in this repository is under the [MIT License](LICENSE).
 
 NVIDIA's libraries are proprietary and not part of this repository. `install.sh`
 gets them from NVIDIA, and using them means accepting the
