@@ -9,6 +9,11 @@ It works with an unmodified mpv: a small native VapourSynth plugin runs NVIDIA's
 VSR model, and an mpv script puts it in the video chain when it is useful.
 Python packages, the CUDA toolkit and an NGC account are not needed.
 
+![Big Buck Bunny at 480p, upscaled to 1080p by mpv and by RTX VSR, shown in turn](assets/bunny.gif)
+
+The 480p release of *Big Buck Bunny* in a 1080p mpv window, by mpv's best scaler and
+by VSR (`VSR_High`). The difference is in the bark, the fur and the grass.
+
 ## Requirements
 
 - x86_64 Linux, NVIDIA RTX GPU (20 series or newer)
@@ -77,22 +82,32 @@ the frame rate. Keys, defaults and more are in [`vsr.conf`](mpv/vsr.conf).
 
 ## Is it better than mpv's own scaler?
 
-A little at 3x, barely at 2x, and not visibly at 1.5x or less.
+A little at 3x, barely at 2x, and not visibly at 1.5x or less. Plain bicubic scaling is
+only slightly worse than mpv's scaler, so VSR is not far ahead of it either.
 
-Enlarged 3x, shown at 200%:
+The test: frames from *Tears of Steel*, taken from the lossless 1920x800 release, were
+scaled down, compressed with x264, and enlarged to full size again in mpv. Then the
+result is compared with the original frame.
 
-![Crops enlarged 3x: original, mpv only, VSR_High and Streaming_Ultra](assets/compare-3x.png)
+- **Original** is the full-size frame itself, nothing was done to it. It is the goal,
+  so it always looks best: detail lost in the small copy cannot be fully recovered.
+- **Bicubic** is NVIDIA's own bicubic mode (`VSR_Bicubic`), as simple scaling.
+- **mpv only** is mpv's best scaler, from `profile=high-quality` (`ewa_lanczossharp`).
+- **VSR_High** and **Streaming_Ultra** are NVIDIA's AI models.
+
+Enlarged 3x (640x266 at 500 kbit/s to 1920x800), crops shown at 200%:
+
+![Crops enlarged 3x: original, bicubic, mpv only, VSR_High and Streaming_Ultra](assets/compare-3x.png)
 
 <details>
-<summary>The same crops enlarged 1.5x</summary>
+<summary>The same crops enlarged 1.5x (1280x534 at 2 Mbit/s)</summary>
 
-![Crops enlarged 1.5x: original, mpv only, VSR_High and Streaming_Ultra](assets/compare-1.5x.png)
+![Crops enlarged 1.5x: original, bicubic, mpv only, VSR_High and Streaming_Ultra](assets/compare-1.5x.png)
 
 </details>
 
-The test: 16 frames from 8 scenes of *Tears of Steel*, taken from the lossless 1920x800
-release, were scaled down, compressed with x264, and enlarged to full size again by mpv.
-The scores are VMAF-NEG against the original frames; higher is closer to the original.
+For the scores, 16 frames from 8 scenes were tested the same way. They are VMAF-NEG
+against the original frames; higher is closer to the original.
 
 | | 3x (500 kbit/s) | 2x (1 Mbit/s) | 1.5x (2 Mbit/s) |
 |---|---|---|---|
@@ -106,6 +121,8 @@ The scores are VMAF-NEG against the original frames; higher is closer to the ori
 | `Denoise_Medium` + `VSR_High` | 74.5 | 90.4 | 96.0 |
 | `Deblur_Medium` + `VSR_High` | 65.6 | 75.9 | 83.1 |
 
+- On the four crops above at 3x, bicubic scored 62.5, mpv only 63.6 and `VSR_High` 66.6.
+  At 1.5x all three were within 0.3 of each other.
 - The level from low to ultra makes little difference.
 - Streaming at full strength and deblur look sharper, but end up further from the original.
 - A 1080p web release of a TV series gave the same picture: `VSR_High` against mpv only was
@@ -163,9 +180,10 @@ installation.
 
 The code in this repository is under the [MIT License](LICENSE).
 
-The comparison pictures are cropped and processed frames from *Tears of Steel*,
-(CC) Blender Foundation | [mango.blender.org](https://mango.blender.org), under
-[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+The comparison pictures are processed frames from *Tears of Steel*, (CC) Blender
+Foundation | [mango.blender.org](https://mango.blender.org), and *Big Buck Bunny*,
+(c) copyright 2008, Blender Foundation | [www.bigbuckbunny.org](https://www.bigbuckbunny.org),
+both under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
 
 NVIDIA's libraries are proprietary and not part of this repository. `install.sh`
 gets them from NVIDIA, and using them means accepting the
