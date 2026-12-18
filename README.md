@@ -9,10 +9,12 @@ It works with an unmodified mpv: a small native VapourSynth plugin runs NVIDIA's
 VSR model, and an mpv script puts it in the video chain when it is useful.
 Python packages, the CUDA toolkit and an NGC account are not needed.
 
-![Big Buck Bunny at 480p, upscaled to 1080p by mpv and by RTX VSR, shown in turn](assets/bunny.gif)
+![Big Buck Bunny at 480p, upscaled to 1080p by mpv and by RTX VSR, shown in turn](assets/bunny.png)
 
 The 480p release of *Big Buck Bunny* in a 1080p mpv window, by mpv's best scaler and
-by VSR (`VSR_High`). The difference is in the bark, the fur and the grass.
+by VSR (`VSR_High`), shown in turn. These are two crops of the 1080p picture, enlarged
+2× with no smoothing and stored without loss, so the detail survives on a web page.
+Look at the eyes, the eyebrows and the fur on the tail.
 
 ## Requirements
 
