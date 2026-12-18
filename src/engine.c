@@ -3,6 +3,7 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,7 +51,8 @@ typedef struct {
     unsigned long long bufferBytes;
 } NvCVImage;
 
-enum { NVCV_RGB10A2 = 13, NVCV_P32 = 11, NVCV_INTERLEAVED = 0, NVCV_GPU = 1 };
+enum { NVCV_RGBA = 6, NVCV_RGB10A2 = 13, NVCV_U8 = 1, NVCV_P32 = 11, NVCV_INTERLEAVED = 0,
+       NVCV_GPU = 1 };
 enum { VFX_ENCODING_RGB10A2 = 1 };
 
 #define CUDA_FUNCS(X) \
@@ -109,6 +111,8 @@ static const char *const vfx_libs[] = {
     "libnvVFXVideoSuperRes.so",
 };
 #define NUM_VFX_LIBS (sizeof(vfx_libs) / sizeof(vfx_libs[0]))
+// RTX Video HDR. Optional, as installations from before it was added lack it.
+static const char *const hdr_libs[] = {"libnvidia-ngx-truehdr.so.1.2.3", "libnvVFXTrueHDR.so"};
 
 extern const char kernels_ptx[];
 __asm__(".section .rodata\n.global kernels_ptx\n.hidden kernels_ptx\nkernels_ptx:\n"
@@ -124,9 +128,10 @@ __asm__(".section .rodata\n.global kernels_ptx\n.hidden kernels_ptx\nkernels_ptx
 typedef struct Model {
     NvVFX_Handle effect;
     NvVFX_Handle pre[NUM_PRE];  // created when first needed
+    NvVFX_Handle hdr;           // likewise
     CUstream stream;
     int device;
-    bool loaded, pre_loaded[NUM_PRE];
+    bool loaded, pre_loaded[NUM_PRE], hdr_loaded;
     struct Model *next;
 } Model;
 
@@ -143,9 +148,13 @@ struct Engine {
     Engine *next;
 
     CUcontext ctx;
-    CUfunction yuv_to_rgb, rgb_to_luma, rgb_to_chroma;
+    CUfunction yuv_to_rgb, rgb_to_luma, rgb_to_chroma, rgb10_to_rgba8;
     Model *model;
-    NvCVImage rgb_in, rgb_pre[NUM_PRE], rgb_out;
+    // rgb_out is what is converted to YUV. With HDR, the upscaler writes to rgb_sdr
+    // instead, which is converted to rgba8 for RTX Video HDR, which writes rgb_out.
+    NvCVImage rgb_in, rgb_pre[NUM_PRE], rgb_sdr, rgba8, rgb_out;
+    NvCVImage *hdr_src;         // the SDR picture RTX Video HDR gets, or NULL
+    bool upscale;               // false if only HDR is wanted, at the same size
     CUdeviceptr in_plane[3], out_plane[3];
     size_t in_pitch[3], out_pitch[3];
 
@@ -155,7 +164,7 @@ struct Engine {
 };
 
 static pthread_mutex_t global_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool libs_loaded;
+static bool libs_loaded, hdr_libs_loaded;
 static CUcontext contexts[MAX_DEVICES];
 static Engine *engines;
 static Model *spare_models;
@@ -208,6 +217,12 @@ static bool load_libs(const char *libdir, char *err, size_t err_size)
             vfx = lib;
         if (!strcmp(vfx_libs[i], "libNVCVImage.so"))
             image = lib;
+    }
+    hdr_libs_loaded = true;
+    for (size_t i = 0; i < sizeof(hdr_libs) / sizeof(hdr_libs[0]); i++) {
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", libdir, hdr_libs[i]);
+        hdr_libs_loaded = hdr_libs_loaded && !access(path, R_OK) && dlopen(path, RTLD_NOW);
     }
 #define X(name, sym, args) \
     *(void **)&name = dlsym(vfx, sym); \
@@ -285,6 +300,8 @@ static void model_free(Model *m)
         if (m->pre[i])
             NvVFX_DestroyEffect(m->pre[i]);
     }
+    if (m->hdr)
+        NvVFX_DestroyEffect(m->hdr);
     if (m->stream)
         cuStreamDestroy(m->stream);
     free(m);
@@ -310,6 +327,27 @@ static bool effect_setup(NvVFX_Handle effect, int quality, float strength, NvCVI
     if (!*loaded)
         VFX(NvVFX_Load(effect));
     *loaded = true;
+    return true;
+error:
+    return false;
+}
+
+static bool hdr_setup(Model *m, const EngineHdr *hdr, NvCVImage *src, NvCVImage *dst,
+                      char *err, size_t err_size)
+{
+    if (!m->hdr) {
+        VFX(NvVFX_CreateEffect("TrueHDR", &m->hdr));
+        VFX(NvVFX_SetCudaStream(m->hdr, "CudaStream", m->stream));
+    }
+    VFX(NvVFX_SetU32(m->hdr, "Luminance", hdr->peak));
+    VFX(NvVFX_SetU32(m->hdr, "Contrast", hdr->contrast));
+    VFX(NvVFX_SetU32(m->hdr, "Saturation", hdr->saturation));
+    VFX(NvVFX_SetU32(m->hdr, "MiddleGray", hdr->middle_gray));
+    VFX(NvVFX_SetImage(m->hdr, "SrcImage0", src));
+    VFX(NvVFX_SetImage(m->hdr, "DstImage0", dst));
+    if (!m->hdr_loaded)
+        VFX(NvVFX_Load(m->hdr));
+    m->hdr_loaded = true;
     return true;
 error:
     return false;
@@ -342,7 +380,7 @@ error:
 // Keeps one spare. One that never loaded is not worth keeping.
 static void model_put(Model *m)
 {
-    if (!m->loaded || spare_models) {
+    if (!(m->loaded || m->hdr_loaded) || spare_models) {
         model_free(m);
         return;
     }
@@ -362,6 +400,10 @@ static void engine_free(Engine *e)
         if (e->rgb_pre[i].pixels)
             NvCVImage_Dealloc(&e->rgb_pre[i]);
     }
+    if (e->rgb_sdr.pixels)
+        NvCVImage_Dealloc(&e->rgb_sdr);
+    if (e->rgba8.pixels)
+        NvCVImage_Dealloc(&e->rgba8);
     if (e->rgb_out.pixels)
         NvCVImage_Dealloc(&e->rgb_out);
     for (int p = 0; p < 3; p++) {
@@ -385,15 +427,38 @@ static void engine_free(Engine *e)
     free(e);
 }
 
+static CUresult launch(Engine *e, CUfunction fn, KernelParams *p, int w, int h)
+{
+    enum { BW = 32, BH = 8 };
+    void *args[] = { p };
+    return cuLaunchKernel(fn, (w + BW - 1) / BW, (h + BH - 1) / BH, 1, BW, BH, 1, 0,
+                          e->model->stream, args, NULL);
+}
+
 // Queues all passes on the GPU.
-static NvCV_Status run_model(Engine *e, int async)
+static bool run_model(Engine *e, int async, char *err, size_t err_size)
 {
     for (int i = 0; i < NUM_PRE; i++) {
-        NvCV_Status r = e->cfg.pre[i] ? NvVFX_Run(e->model->pre[i], async) : 0;
-        if (r)
-            return r;
+        if (e->cfg.pre[i])
+            VFX(NvVFX_Run(e->model->pre[i], async));
     }
-    return NvVFX_Run(e->model->effect, async);
+    if (e->upscale)
+        VFX(NvVFX_Run(e->model->effect, async));
+    if (e->hdr_src) {
+        KernelParams p = {
+            .rgb = (CUdeviceptr)e->hdr_src->pixels,
+            .rgb_pitch = e->hdr_src->pitch,
+            .w = e->rgba8.width,
+            .h = e->rgba8.height,
+            .plane = {(CUdeviceptr)e->rgba8.pixels},
+            .pitch = {e->rgba8.pitch},
+        };
+        CU(launch(e, e->rgb10_to_rgba8, &p, p.w, p.h));
+        VFX(NvVFX_Run(e->model->hdr, async));
+    }
+    return true;
+error:
+    return false;
 }
 
 static Engine *engine_create(const EngineConfig *cfg, char *err, size_t err_size)
@@ -414,6 +479,14 @@ static Engine *engine_create(const EngineConfig *cfg, char *err, size_t err_size
     CU(cuModuleGetFunction(&e->yuv_to_rgb, module, "yuv_to_rgb"));
     CU(cuModuleGetFunction(&e->rgb_to_luma, module, "rgb_to_luma"));
     CU(cuModuleGetFunction(&e->rgb_to_chroma, module, "rgb_to_chroma"));
+    CU(cuModuleGetFunction(&e->rgb10_to_rgba8, module, "rgb10_to_rgba8"));
+
+    bool hdr = cfg->hdr.peak > 0;
+    if (hdr && !hdr_libs_loaded) {
+        fail(err, err_size, "the RTX Video HDR libraries are missing; run install.sh again");
+        goto error;
+    }
+    e->upscale = engine_upscales(cfg);
 
     for (int p = 0; p < 3; p++) {
         size_t bytes, rows;
@@ -449,18 +522,35 @@ static Engine *engine_create(const EngineConfig *cfg, char *err, size_t err_size
             goto error;
         src = &e->rgb_pre[i];
     }
-    if (!effect_setup(m->effect, cfg->quality, cfg->strength, src, &e->rgb_out,
-                      &m->loaded, err, err_size))
-        goto error;
+    if (e->upscale) {
+        NvCVImage *dst = &e->rgb_out;
+        if (hdr) {
+            VFX(NvCVImage_Alloc(&e->rgb_sdr, cfg->out_w, cfg->out_h, NVCV_RGB10A2, NVCV_P32,
+                                NVCV_INTERLEAVED, NVCV_GPU, 32));
+            dst = &e->rgb_sdr;
+        }
+        if (!effect_setup(m->effect, cfg->quality, cfg->strength, src, dst,
+                          &m->loaded, err, err_size))
+            goto error;
+        src = dst;
+    }
+    if (hdr) {
+        VFX(NvCVImage_Alloc(&e->rgba8, cfg->out_w, cfg->out_h, NVCV_RGBA, NVCV_U8,
+                            NVCV_INTERLEAVED, NVCV_GPU, 32));
+        if (!hdr_setup(m, &cfg->hdr, &e->rgba8, &e->rgb_out, err, err_size))
+            goto error;
+        e->hdr_src = src;
+    }
     // The first run at a new size allocates memory. Get it over with now.
-    VFX(run_model(e, 0));
+    if (!run_model(e, 0, err, err_size))
+        goto error;
     CU(cuStreamSynchronize(m->stream));
     return e;
 
 error:
     // A model that failed is in an unknown state; do not reuse it.
     if (e->model)
-        e->model->loaded = false;
+        e->model->loaded = e->model->hdr_loaded = false;
     engine_free(e);
     return NULL;
 }
@@ -496,15 +586,21 @@ static bool same_config(const EngineConfig *a, const EngineConfig *b)
            a->ssh == b->ssh && a->out_ssw == b->out_ssw && a->out_ssh == b->out_ssh &&
            a->in_bits == b->in_bits && a->out_bits == b->out_bits &&
            a->quality == b->quality && a->strength == b->strength &&
-           !memcmp(a->pre, b->pre, sizeof(a->pre));
+           !memcmp(a->pre, b->pre, sizeof(a->pre)) && !memcmp(&a->hdr, &b->hdr, sizeof(a->hdr));
+}
+
+bool engine_upscales(const EngineConfig *cfg)
+{
+    return !cfg->hdr.peak || cfg->out_w != cfg->in_w || cfg->out_h != cfg->in_h;
 }
 
 static bool model_is_warm(const Model *m, const EngineConfig *cfg)
 {
-    bool warm = m->device == cfg->device;
+    // A model kept from HDR alone has not loaded the upscaler.
+    bool warm = m->device == cfg->device && (!engine_upscales(cfg) || m->loaded);
     for (int i = 0; i < NUM_PRE; i++)
         warm &= !cfg->pre[i] || m->pre_loaded[i];
-    return warm;
+    return warm && (!cfg->hdr.peak || m->hdr_loaded);
 }
 
 bool engine_is_warm(const EngineConfig *cfg)
@@ -600,15 +696,11 @@ static KernelParams kernel_params(const Engine *e, bool out, const EngineColor *
         p.plane[i] = out ? e->out_plane[i] : e->in_plane[i];
         p.pitch[i] = out ? e->out_pitch[i] : e->in_pitch[i];
     }
+    if (!out && e->hdr_src && color->gamut) {
+        p.gamut = 1;
+        memcpy(p.gamut_matrix, color->gamut_matrix, sizeof(p.gamut_matrix));
+    }
     return p;
-}
-
-static CUresult launch(Engine *e, CUfunction fn, KernelParams *p, int w, int h)
-{
-    enum { BW = 32, BH = 8 };
-    void *args[] = { p };
-    return cuLaunchKernel(fn, (w + BW - 1) / BW, (h + BH - 1) / BH, 1, BW, BH, 1, 0,
-                          e->model->stream, args, NULL);
 }
 
 // Queues all GPU work for one frame. Needs e->lock and the context.
@@ -624,9 +716,14 @@ static bool submit(Engine *e, Slot *slot, const EngineColor *color, char *err, s
         }, e->model->stream));
     }
 
-    KernelParams in = kernel_params(e, false, color), out = kernel_params(e, true, color);
+    // HDR10 is always BT.2020 YUV in limited range.
+    EngineColor out_color = *color;
+    if (e->hdr_src)
+        out_color = (EngineColor){.kr = 0.2627f, .kb = 0.0593f, .limited = true};
+    KernelParams in = kernel_params(e, false, color), out = kernel_params(e, true, &out_color);
     CU(launch(e, e->yuv_to_rgb, &in, in.w, in.h));
-    VFX(run_model(e, 1));
+    if (!run_model(e, 1, err, err_size))
+        goto error;
     CU(launch(e, e->rgb_to_luma, &out, out.w, out.h));
     CU(launch(e, e->rgb_to_chroma, &out, out.cw, out.ch));
 
@@ -712,7 +809,8 @@ double engine_benchmark(Engine *e)
     // An idle GPU needs a moment to raise its clocks, so take the best of several.
     for (int i = 0; i < 12; i++) {
         double start = now_ms();
-        if (run_model(e, 0) || cuStreamSynchronize(e->model->stream)) {
+        char err[1];
+        if (!run_model(e, 0, err, sizeof(err)) || cuStreamSynchronize(e->model->stream)) {
             best = -1;
             break;
         }

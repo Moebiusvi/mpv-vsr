@@ -11,6 +11,7 @@ LIBS=(
     nvvfx/libs/libcudnn.so.9
     nvvfx/libs/{libNVCVImage,libnvngxruntime,libVideoFXLocal,libVideoFX,libnvVFXVideoSuperRes}.so
     nvvfx/libs/libnvidia-ngx-vsr.so.1.8.3
+    nvvfx/libs/{libnvVFXTrueHDR.so,libnvidia-ngx-truehdr.so.1.2.3}
 )
 
 DATA=${XDG_DATA_HOME:-$HOME/.local/share}/mpv-vsr

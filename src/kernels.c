@@ -29,6 +29,26 @@ static inline void store(const KernelParams *p, int plane, int x, int y, float v
         ((GLOBAL unsigned char *)row)[x] = i;
 }
 
+// x^y for x >= 0, accurate enough for 10-bit values.
+static inline float powf_pos(float x, float y)
+{
+    return x > 0 ? __nvvm_ex2_approx_f(y * __nvvm_lg2_approx_f(x)) : 0;
+}
+
+// Converts gamma-encoded RGB to other primaries, in linear light. SDR video is
+// taken as gamma 2.4 (BT.1886 with a black display). Colours outside the new
+// primaries are clipped.
+static inline void convert_gamut(const KernelParams *p, float c[3])
+{
+    float lin[3];
+    for (int k = 0; k < 3; k++)
+        lin[k] = powf_pos(clampf(c[k], 0, 1), 2.4f);
+    for (int k = 0; k < 3; k++) {
+        const float *m = p->gamut_matrix + 3 * k;
+        c[k] = powf_pos(clampf(m[0] * lin[0] + m[1] * lin[1] + m[2] * lin[2], 0, 1), 1 / 2.4f);
+    }
+}
+
 static inline void catmull_rom(float t, float w[4])
 {
     float t2 = t * t, t3 = t2 * t;
@@ -70,10 +90,13 @@ KERNEL yuv_to_rgb(KernelParams p)
     float r = luma + 2 * (1 - p.kr) * c[1];
     float b = luma + 2 * (1 - p.kb) * c[0];
     float g = (luma - p.kr * r - p.kb * b) / (1 - p.kr - p.kb);
+    float rgb[3] = {r, g, b};
+    if (p.gamut)
+        convert_gamut(&p, rgb);
 
-    unsigned ri = (unsigned)(clampf(r, 0, 1) * 1023 + 0.5f);
-    unsigned gi = (unsigned)(clampf(g, 0, 1) * 1023 + 0.5f);
-    unsigned bi = (unsigned)(clampf(b, 0, 1) * 1023 + 0.5f);
+    unsigned ri = (unsigned)(clampf(rgb[0], 0, 1) * 1023 + 0.5f);
+    unsigned gi = (unsigned)(clampf(rgb[1], 0, 1) * 1023 + 0.5f);
+    unsigned bi = (unsigned)(clampf(rgb[2], 0, 1) * 1023 + 0.5f);
     ((GLOBAL unsigned *)(p.rgb + (unsigned long long)y * p.rgb_pitch))[x] =
         ri | gi << 10 | bi << 20 | 3u << 30;
 }
@@ -131,4 +154,19 @@ KERNEL rgb_to_chroma(KernelParams p)
     float luma = luma_of(&p, acc);
     store(&p, 1, x, y, (acc[2] - luma) / (2 * (1 - p.kb)) / p.c_scale + p.c_off);
     store(&p, 2, x, y, (acc[0] - luma) / (2 * (1 - p.kr)) / p.c_scale + p.c_off);
+}
+
+// Packed RGB10A2 to the RGBA8 that RTX Video HDR takes as input. The `rgb` and
+// `plane[0]` fields give source and destination, both of size w x h.
+KERNEL rgb10_to_rgba8(KernelParams p)
+{
+    int x = GID_X, y = GID_Y;
+    if (x >= p.w || y >= p.h)
+        return;
+    float c[3];
+    load_rgb(&p, x, y, c);
+    unsigned v = 255u << 24;
+    for (int k = 0; k < 3; k++)
+        v |= (unsigned)(c[k] * 255 + 0.5f) << (8 * k);
+    ((GLOBAL unsigned *)(p.plane[0] + (unsigned long long)y * p.pitch[0]))[x] = v;
 }

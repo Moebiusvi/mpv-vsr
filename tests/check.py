@@ -106,4 +106,85 @@ check("odd output size gives 4:4:4", (frame.width, frame.height) == (1281, 769) 
       odd.format.subsampling_w == 0 and odd.format.subsampling_h == 0 and
       np.asarray(frame[1]).shape == (769, 1281))
 
+
+def pq_nits(code10):
+    """Luminance of a limited-range 10-bit PQ code value."""
+    m1, m2, c1, c2, c3 = 0.1593017578125, 78.84375, 0.8359375, 18.8515625, 18.6875
+    p = np.clip((code10 / 4 - 16) / 219, 0, 1) ** (1 / m2)
+    return 10000 * (np.maximum(p - c1, 0) / (c2 - c3 * p)) ** (1 / m1)
+
+
+# RTX Video HDR: SDR in, HDR10 out. Measured on a gradient, as the model treats
+# flat pictures differently.
+ramp = core.std.BlankClip(format=vs.YUV444P8, width=256, height=64, length=1)
+
+
+def fill_ramp(n, f):
+    f = f.copy()
+    np.asarray(f[0])[:] = np.linspace(16, 235, 256).astype(np.uint8)
+    for p in (1, 2):
+        np.asarray(f[p])[:] = 128
+    np.asarray(f[2])[:, :16] = 200       # a red area
+    return f
+
+
+ramp = ramp.std.ModifyFrame(ramp, fill_ramp).std.SetFrameProps(_Matrix=1, _Range=1)
+for w, h in ((256, 64), (512, 128)):
+    try:
+        frame = upscale(ramp, w, h, hdr=1000).get_frame(0)
+    except vs.Error as e:
+        check(f"RTX Video HDR at {w}x{h} ({e})", False)
+        continue
+    props = {k: int(frame.props[k]) for k in ("_Matrix", "_Primaries", "_Transfer", "_Range")}
+    row = pq_nits(np.asarray(frame[0])[h // 2].astype(float))
+    gray, white = row[w // 2], row[w * 254 // 256]
+    # Averaged, as the upscaler adds fine grain.
+    blocks = row[w // 8:w * 15 // 16].reshape(-1, w // 32).mean(axis=1)
+    cr = np.asarray(frame[2])[h // 2, w // 32] / 4
+    check(f"RTX Video HDR at {w}x{h} (gray {gray:.0f}, white {white:.0f} nits)",
+          props == {"_Matrix": 9, "_Primaries": 9, "_Transfer": 16, "_Range": 0} and
+          np.all(np.diff(blocks) > 0) and 25 < gray < 100 and
+          250 < white <= 1000 and cr > 140)
+
+plain = upscale(ramp, 512, 128).get_frame(0)
+check("no HDR tags without RTX Video HDR", plain.props.get("_Transfer") != 16)
+try:
+    upscale(ramp, 512, 128, hdr=100)
+    check("invalid HDR peak is refused", False)
+except vs.Error:
+    check("invalid HDR peak is refused", True)
+
+
+# RTX Video HDR takes its input as BT.709, so other primaries are converted first.
+# A BT.709 colour converted to BT.2020 by zimg must come out as the original does,
+# and grey must stay grey with the DCI white point.
+def linear_patch(rgb, primaries):
+    clip = core.std.BlankClip(format=vs.RGBS, width=256, height=64, length=1, color=list(rgb))
+    clip = clip.resize.Point(transfer_in_s="linear", transfer_s="linear",
+                             primaries_in_s="709", primaries_s=primaries)
+    a = np.asarray(clip.get_frame(0)[0])[0, 0], np.asarray(clip.get_frame(0)[1])[0, 0], \
+        np.asarray(clip.get_frame(0)[2])[0, 0]
+    enc = [float(np.clip(v, 0, 1)) ** (1 / 2.4) for v in a]
+    yuv = core.std.BlankClip(format=vs.RGBS, width=256, height=64, length=1, color=enc)
+    return yuv.resize.Point(format=vs.YUV444P16, matrix_s="709", range_s="limited")
+
+
+def hdr_chroma(clip, code):
+    clip = clip.std.SetFrameProps(_Matrix=1, _Range=1, _Primaries=code)
+    frame = upscale(clip, 256, 64, hdr=1000).get_frame(0)
+    return np.array([np.asarray(frame[p])[32, 128] / 4 for p in (1, 2)])
+
+
+color = (0.45, 0.15, 0.08)
+diff = np.abs(hdr_chroma(linear_patch(color, "2020"), 9) -
+              hdr_chroma(linear_patch(color, "709"), 1)).max()
+off = np.abs(hdr_chroma(linear_patch((0.2, 0.2, 0.2), "709"), 11) - 128).max()
+check(f"other primaries converted for RTX Video HDR (off by {diff:.2f}, grey {off:.2f})",
+      diff < 1.5 and off < 1)
+try:
+    upscale(ramp, 512, 128, hdr=1000, primaries=3)
+    check("unsupported primaries are refused", False)
+except vs.Error:
+    check("unsupported primaries are refused", True)
+
 sys.exit(failures > 0)

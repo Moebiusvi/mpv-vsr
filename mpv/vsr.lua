@@ -19,6 +19,11 @@ local o = {
     deblur = "off",
     min_scale = 1.1,
     hdr = false,
+    sdr_to_hdr = false,
+    hdr_peak = 650,
+    hdr_contrast = 100,
+    hdr_saturation = 100,
+    hdr_middle_gray = 50,
     device = 0,
     dir = "",
     key_toggle = "Ctrl+u",
@@ -28,11 +33,12 @@ local o = {
     key_denoise = "Alt+d",
     key_deblur = "Alt+b",
     key_menu = "Alt+m",
+    key_hdr = "Alt+h",
 }
 
 -- What the menu saves as default, and the original values to reset them to.
 local SAVED = {"enabled", "mode", "quality", "strength_standard", "strength_highbitrate",
-               "strength_streaming", "denoise", "deblur"}
+               "strength_streaming", "denoise", "deblur", "sdr_to_hdr"}
 local ORIGINAL = {}
 for _, name in ipairs(SAVED) do
     ORIGINAL[name] = o[name]
@@ -60,6 +66,19 @@ local STRENGTHS = {0, 0.25, 0.5, 0.75, 1}
 local MAX_SIZE = 8192       -- output width and height
 local END_MARGIN = 2        -- seconds; see refresh_near_end()
 local SETTLE_TIME = 0.25    -- wait for window resizing to finish
+-- mpv's names of YUV matrices, and zimg's, for the HDR fallback frames.
+local ZIMG_MATRIX = {["bt.601"] = "170m", ["bt.709"] = "709", ["smpte-240m"] = "240m",
+                     ["bt.2020-ncl"] = "2020ncl", fcc = "fcc"}
+-- Primaries RTX Video HDR can work with: ITU-T H.273 numbers for the plugin, which
+-- converts them to BT.709 for the model, and zimg's names for the fallback frames.
+local PRIMARIES = {
+    ["bt.709"] = {1, "709"}, ["bt.470m"] = {4, "470m"}, ["bt.601-625"] = {5, "470bg"},
+    ["bt.601-525"] = {6, "170m"}, ["film-c"] = {8, "film"}, ["bt.2020"] = {9, "2020"},
+    ["dci-p3"] = {11, "st431-2"}, ["display-p3"] = {12, "st432-1"},
+    -- zimg cannot convert from EBU 3213; SMPTE-C is close, for the moment it is shown.
+    ["ebu3213"] = {22, "170m"},
+}
+local RETRY_TIME = 0.5      -- see the log-message handler
 
 local applied               -- what the filter in the chain was made from
 local failed                -- settings that did not work, to not retry them
@@ -68,6 +87,8 @@ local show_result = false   -- report the next status on the OSD
 local running              -- name of the upscaling mode in use, as auto hides the level
 local change_note           -- what the user just changed, shown along with it
 local status_timer, status_tries
+local added_at = 0          -- when the filter was last put in
+local retried = false       -- after a failure that may have been the previous filter's
 local streaming_works       -- it has run on this GPU
 local update
 
@@ -99,8 +120,17 @@ local function wanted()
     if track.image or track.albumart then
         return nil, "not a video"
     end
-    if (p.gamma == "pq" or p.gamma == "hlg") and not o.hdr then
+    local hdr_source = p.gamma == "pq" or p.gamma == "hlg"
+    if hdr_source and not o.hdr then
         return nil, "off for HDR video"
+    end
+    -- RTX Video HDR, for SDR video only. The colorimetry comes from video-params,
+    -- which has mpv's guess where the file says nothing ("auto" in video-dec-params).
+    local vp = mp.get_property_native("video-params") or {}
+    local primaries = PRIMARIES[vp.primaries or "bt.709"]
+    local to_hdr = o.sdr_to_hdr and not hdr_source and primaries ~= nil
+    if o.sdr_to_hdr and not hdr_source and not primaries then
+        msg.verbose("no RTX Video HDR for colour primaries " .. tostring(vp.primaries))
     end
     if p.colormatrix == "dolbyvision" or p.colormatrix == "ycgco" or p.colormatrix == "bt.2100-pq"
         or p.colormatrix == "bt.2100-hlg"
@@ -130,13 +160,16 @@ local function wanted()
     -- The output must cover exactly the pixels the video is shown on. Otherwise mpv
     -- resamples it once more, which blurs and shifts everything VSR made.
     local scale = math.min(show_h / h, MAX_SIZE / w, MAX_SIZE / h)
-    if scale < o.min_scale then
+    local upscale = scale >= o.min_scale
+    if not upscale and not to_hdr then
         return nil, "not needed at this size"
     end
     local out_w, out_h
     -- 0 if the file does not say. mpv reports square pixels as 0.99976 or so.
     local par = p.par or 0
-    if scale < show_h / h then
+    if not upscale then
+        out_w, out_h = w, h     -- HDR only, and mpv scales it
+    elseif scale < show_h / h then
         out_w, out_h = math.floor(w * scale + 0.5), math.floor(h * scale + 0.5)
     elseif par == 0 or math.abs(par - 1) < 0.001 then
         out_w, out_h = math.floor(show_w + 0.5), math.floor(show_h + 0.5)
@@ -154,15 +187,55 @@ local function wanted()
         mode = o.mode, quality = o.quality, device = o.device,
         strength = o["strength_" .. o.mode] or 1, denoise = o.denoise, deblur = o.deblur,
         fps = fps * math.max(1, mp.get_property_number("speed", 1)),
+        hdr = to_hdr and o.hdr_peak or nil,
+        hdr_contrast = to_hdr and o.hdr_contrast or nil,
+        hdr_saturation = to_hdr and o.hdr_saturation or nil,
+        hdr_middle_gray = to_hdr and o.hdr_middle_gray or nil,
+        primaries = to_hdr and primaries[1] or nil,
+        source = to_hdr and {
+            matrix = ZIMG_MATRIX[vp.colormatrix] or "709",
+            primaries = primaries[2],
+            range = vp.colorlevels == "full" and "full" or "limited",
+        } or nil,
     }
+end
+
+-- Puts the filters for `want` into the chain, or takes them out if it is nil, in
+-- one change, so that no frame passes a half-updated chain. A filter that is
+-- already there keeps its place: mpv keeps filters that did not change running.
+local function set_filters(want, script, args)
+    local chain, position = {}, nil
+    for _, f in ipairs(mp.get_property_native("vf") or {}) do
+        if f.label == "vsr" then
+            position = #chain + 1
+        elseif f.label ~= "vsr-convert" and f.label ~= "vsr-hdr" then
+            chain[#chain + 1] = f
+        end
+    end
+    if want then
+        position = position or #chain + 1
+        if want.hdr then
+            -- mpv takes the colour tags of a VapourSynth filter's output from its
+            -- input, so they are corrected afterwards.
+            table.insert(chain, position, {name = "format", label = "vsr-hdr", enabled = true,
+                params = {colormatrix = "bt.2020-ncl", colorlevels = "limited",
+                          primaries = "bt.2020", gamma = "pq", ["max-luma"] = tostring(want.hdr)}})
+        end
+        -- Few concurrent frames are enough to keep the GPU busy; more only add latency.
+        table.insert(chain, position, {name = "vapoursynth", label = "vsr", enabled = true,
+            params = {file = script, ["buffered-frames"] = "2", ["concurrent-frames"] = "3",
+                      ["user-data"] = args}})
+        if want.convert then
+            table.insert(chain, 1, {name = "format", label = "vsr-convert", enabled = true,
+                                    params = {fmt = "yuv444p10"}})
+        end
+    end
+    return mp.set_property_native("vf", chain)
 end
 
 local function remove_filter()
     if applied then
-        mp.commandv("vf", "remove", "@vsr")
-        if applied.convert then
-            mp.commandv("vf", "remove", "@vsr-convert")
-        end
+        set_filters(nil)
         applied = nil
     end
     if status_timer then
@@ -178,10 +251,6 @@ local function refresh_near_end()
     if left and left < END_MARGIN * math.max(1, mp.get_property_number("speed", 1)) then
         mp.commandv("seek", "0", "relative", "exact")
     end
-end
-
-local function quote(s)
-    return "%" .. #s .. "%" .. s
 end
 
 local function percent(strength)
@@ -248,23 +317,37 @@ local function check_status()
         osd("failed, see the log\n" .. err)
         return
     end
-    local from, to, mode, level = line:match("^ok (%S+) (%S+) (%S+) (%S+)")
+    local from, to, mode, level, peak = line:match("^ok (%S+) (%S+) (%S+) (%S+) (%d+)")
     if not from then
         return
     end
-    running = mode_name(mode, level)
-    local text = ("%s → %s, %s"):format(from, to, running)
-    if mode ~= "bicubic" then
-        text = text .. ", strength " .. percent(applied.strength)
+    local text = from
+    running = nil           -- the upscaler does not run with HDR alone
+    if from ~= to then
+        running = mode_name(mode, level)
+        text = ("%s → %s, %s"):format(from, to, running)
+        if mode ~= "bicubic" then
+            text = text .. ", strength " .. percent(applied.strength)
+        end
     end
     for _, pass in ipairs({"denoise", "deblur"}) do
         if applied[pass] ~= "off" then
             text = ("%s, %s_%s"):format(text, capital(pass), capital(applied[pass]))
         end
     end
+    local note = ""
+    if peak ~= "0" then
+        text = ("%s, RTX Video HDR %s nits"):format(text, peak)
+        -- Without HDR output mpv converts the result back to SDR.
+        local target = mp.get_property_native("video-target-params")
+        if target and target.gamma and target.gamma ~= "pq" and target.gamma ~= "hlg" then
+            msg.warn("the display is not in HDR mode, so mpv converts the HDR back to SDR")
+            note = "\n(the display is not in HDR mode)"
+        end
+    end
     streaming_works = streaming_works or applied.mode == "streaming"
     msg.info(text)
-    report(text)
+    report(text .. note)
 end
 
 local function same(a, b)
@@ -291,21 +374,15 @@ local function add_filter(want)
         dir = dir, status_file = status_file, crop = want.crop,
         width = want.width, height = want.height, mode = want.mode, quality = want.quality,
         strength = want.strength, denoise = want.denoise, deblur = want.deblur,
-        fps = want.fps, device = want.device,
+        fps = want.fps, device = want.device, hdr = want.hdr, hdr_contrast = want.hdr_contrast,
+        hdr_saturation = want.hdr_saturation, hdr_middle_gray = want.hdr_middle_gray,
+        primaries = want.primaries, source = want.source,
         -- A paused frame would not be redrawn once the model is ready.
         wait = mp.get_property_native("pause"),
     })
-    if applied and applied.convert and not want.convert then
-        mp.commandv("vf", "remove", "@vsr-convert")
-    end
-    if want.convert and not (applied and applied.convert) then
-        mp.commandv("vf", "pre", "@vsr-convert:format=fmt=yuv444p10")
-    end
-    -- Adding a filter whose label exists replaces it in place. Few concurrent
-    -- frames are enough to keep the GPU busy; more only add latency.
-    local ok = mp.commandv("vf", "add", "@vsr:vapoursynth=file=" .. quote(script) ..
-                           ":buffered-frames=2:concurrent-frames=3:user-data=" .. quote(args))
+    local ok = set_filters(want, script, args)
     applied = want
+    added_at = mp.get_time()
     if not ok then
         msg.error("mpv could not create the filter")
         failed = want
@@ -349,6 +426,7 @@ local function user_update(note)
         osd(note)
     end
     failed = nil
+    retried = false
     show_result = true
     change_note = note
     update()
@@ -399,6 +477,11 @@ end
 local function cycle_pass(name)
     o[name] = cycle(LEVELS, o[name])
     user_update(name .. " " .. o[name])
+end
+
+local function toggle_hdr()
+    o.sdr_to_hdr = not o.sdr_to_hdr
+    user_update("RTX Video HDR " .. (o.sdr_to_hdr and "on" or "off"))
 end
 
 -- Writes the settings to vsr.conf, or comments them out again. All other lines stay.
@@ -462,6 +545,9 @@ local function save_default()
                 text = ("%s, %s_%s"):format(text, capital(pass), capital(o[pass]))
             end
         end
+        if o.sdr_to_hdr then
+            text = text .. ", RTX Video HDR"
+        end
         msg.info(text)
         osd(o.enabled and text or text .. ", turned off")
     end
@@ -509,9 +595,11 @@ local function open_menu()
         end
         items[i] = text
     end
-    local actions = {save_default, reset_default}
-    items[#MENU + 1] = "Save current settings as default"
-    items[#MENU + 2] = "Reset to default"
+    local actions = {toggle_hdr, save_default, reset_default}
+    items[#MENU + 1] = ("%s     RTX Video HDR (%d nits)"):format(o.sdr_to_hdr and "●" or "○",
+                                                             o.hdr_peak)
+    items[#MENU + 2] = "Save current settings as default"
+    items[#MENU + 3] = "Reset to default"
     input.select({
         prompt = "RTX VSR mode:",
         items = items,
@@ -557,6 +645,13 @@ local function check_options()
         o[name] = math.min(math.max(o[name], 0), 1)
     end
     o.min_scale = math.max(o.min_scale, 1)
+    local function clamp(name, lo, hi)
+        o[name] = math.floor(math.min(math.max(o[name], lo), hi) + 0.5)
+    end
+    clamp("hdr_peak", 400, 2000)
+    clamp("hdr_contrast", 0, 200)
+    clamp("hdr_saturation", 0, 200)
+    clamp("hdr_middle_gray", 10, 100)
 end
 
 options.read_options(o, "vsr", function()
@@ -576,19 +671,42 @@ bind(o.key_strength, "cycle-strength", cycle_strength)
 bind(o.key_menu, "menu", open_menu)
 bind(o.key_denoise, "cycle-denoise", function() cycle_pass("denoise") end)
 bind(o.key_deblur, "cycle-deblur", function() cycle_pass("deblur") end)
+bind(o.key_hdr, "toggle-hdr", toggle_hdr)
 
-for _, name in ipairs({"video-dec-params", "osd-dimensions", "current-tracks/video",
-                       "container-fps", "speed", "video-crop"}) do
+for _, name in ipairs({"video-dec-params", "video-params", "osd-dimensions",
+                       "current-tracks/video", "container-fps", "speed", "video-crop"}) do
     mp.observe_property(name, "native", schedule_update)
 end
 
 -- Resuming a file must not bring back a filter made for another window size.
 mp.commandv("change-list", "watch-later-options", "remove", "vf")
 
+-- mpv skips a filter that fails while running, without telling scripts. The HDR
+-- tags must not stay on the SDR picture that then passes through.
+mp.enable_messages("error")
+mp.register_event("log-message", function(e)
+    if not applied or not e.text:find("^Disabling filter vsr because") then
+        return
+    end
+    local was = applied
+    remove_filter()
+    -- Messages arrive late. Right after a change, this may be about the filter that
+    -- was replaced, so try once more before giving up on these settings.
+    if mp.get_time() - added_at < RETRY_TIME and not retried then
+        retried = true
+        update()
+        return
+    end
+    msg.error("the filter failed")
+    failed = was
+    osd("failed, see the log")
+end)
+
 mp.register_event("end-file", function()
     update_timer:kill()
     remove_filter()
     failed = nil
+    retried = false
     if window_resize ~= nil then
         mp.set_property_native("auto-window-resize", window_resize)
         window_resize = nil

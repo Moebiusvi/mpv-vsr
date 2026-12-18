@@ -29,7 +29,7 @@ On Arch-based systems: `sudo pacman -S --needed mpv vapoursynth base-devel curl 
 ./install.sh
 ```
 
-This builds the plugin and downloads NVIDIA's libraries (423 MB, of which 170 MB
+This builds the plugin and downloads NVIDIA's libraries (423 MB, of which 180 MB
 are kept) from NVIDIA's package index. Everything goes into your home directory:
 
 | What | Where |
@@ -54,6 +54,7 @@ off when it is not.
 | `Alt+U` (`Alt+Shift+u`) | strength of the current mode: 0 → 25 → 50 → 75 → 100% |
 | `Alt+d` | denoise before upscaling: off → low → medium → high → ultra |
 | `Alt+b` | deblur before upscaling: off → low → medium → high → ultra |
+| `Alt+h` | RTX Video HDR on or off (see below) |
 
 The modes are NVIDIA's, and mpv shows their names:
 
@@ -79,6 +80,26 @@ Each mode remembers its own strength. Changes last until mpv is closed, unless y
 *Save current settings as default* in the menu, which writes them to `vsr.conf`. *Reset to
 default* goes back to the original settings. Quality *auto* measures the GPU and picks the best level that keeps up with
 the frame rate. Keys, defaults and more are in [`vsr.conf`](mpv/vsr.conf).
+
+## RTX Video HDR
+
+NVIDIA's other video model turns SDR video into HDR10: highlights get brighter
+while midtones and shadows stay about where they were. Turn it on with `Alt+h`, in
+the menu, or with `sdr_to_hdr=yes` in `vsr.conf`, and set `hdr_peak` to the peak
+brightness of your display in nits (400 to 2000, default 650). It runs after the
+upscaler, and also on its own when the video is not enlarged. It costs little: on
+an RTX 3070, 1920x1080 → 3840x2160 drops from 62 to 54 fps, and at 1920x1080 alone it
+runs at about 500 fps.
+
+You only see the difference with HDR turned on for the display, for example in
+KDE Plasma under *System Settings → Display & Monitor → High Dynamic Range*, or in
+GNOME under *Settings → Displays → HDR*. mpv's default `vo=gpu-next` then shows the
+result as HDR; if it does not, add `target-colorspace-hint=yes` to `mpv.conf`. With
+the display in SDR mode, mpv converts the result back to SDR, and the OSD says so.
+
+It only applies to SDR video. `hdr_contrast`, `hdr_saturation` and
+`hdr_middle_gray` in `vsr.conf` adjust NVIDIA's mapping. Installations from before
+it was added need `./install.sh` again for its libraries.
 
 ## Is it better than mpv's own scaler?
 
@@ -149,7 +170,7 @@ mpv uses about 0.6 to 1 GB more video memory than without VSR.
 
 ## Limitations
 
-- HDR video is left alone, as the model is made for SDR. `hdr=yes` overrides this.
+- HDR video is not upscaled, as the model is made for SDR. `hdr=yes` overrides this.
 - VSR stays off while the `video-crop` option is set. Cropping stored in the file works.
 - *Exact* seeks (`seek ... exact`) are slow far from a keyframe, since mpv sends all
   frames in between through the filter. Normal seeking is not affected.
@@ -166,7 +187,11 @@ inserts `mpv/vsr.vpy` with it, so that mpv shows the result 1:1 without scaling 
 again. The plugin (`src/`) uploads each frame, converts it to 10-bit RGB in a CUDA
 kernel, runs the VFX SDK's `VideoSuperRes` effect (once more each for denoise and
 deblur), and converts the result to 10-bit 4:4:4 YUV in the matrix and range of the
-source. Full-resolution chroma keeps the colour detail of the upscaled picture and
+source. With RTX Video HDR, the upscaled picture goes through the `TrueHDR` effect
+first and comes out as BT.2020 YUV with the PQ curve. That model takes its input as
+BT.709, so video with other primaries is converted to BT.709 on the way in. mpv takes the colour tags of a
+VapourSynth filter's output from its input, so a `format` filter after it tags the
+picture as HDR10. Full-resolution chroma keeps the colour detail of the upscaled picture and
 allows odd sizes.
 
 Loading the model takes about 350 ms. This happens in the background while plain

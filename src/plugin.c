@@ -1,4 +1,6 @@
 // VapourSynth filter: rtxvsr.Upscale(clip, width, height, ...)
+#include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +34,8 @@ static const char *const level_names[4] = {"low", "medium", "high", "ultra"};
 typedef struct {
     VSNode *node;
     VSNode *fallback;           // optional; shown until the engine is ready
+    bool wait;                  // for the engine instead of showing the fallback
+    int primaries;              // of the source (H.273), unless the frames say
     VSVideoInfo vi;
     EngineConfig cfg;
     const Mode *mode;
@@ -51,10 +55,123 @@ typedef struct {
     char error[400];
 } Filter;
 
+// Chromaticities (x, y) of red, green, blue and white, by ITU-T H.273 number.
+static const struct {
+    int code;
+    double xy[4][2];
+} primaries_table[] = {
+    {1, {{0.640, 0.330}, {0.300, 0.600}, {0.150, 0.060}, {0.3127, 0.3290}}},    // BT.709
+    {4, {{0.670, 0.330}, {0.210, 0.710}, {0.140, 0.080}, {0.310, 0.316}}},      // BT.470 M
+    {5, {{0.640, 0.330}, {0.290, 0.600}, {0.150, 0.060}, {0.3127, 0.3290}}},    // BT.601-625
+    {6, {{0.630, 0.340}, {0.310, 0.595}, {0.155, 0.070}, {0.3127, 0.3290}}},    // BT.601-525
+    {7, {{0.630, 0.340}, {0.310, 0.595}, {0.155, 0.070}, {0.3127, 0.3290}}},    // SMPTE 240M
+    {8, {{0.681, 0.319}, {0.243, 0.692}, {0.145, 0.049}, {0.310, 0.316}}},      // film
+    {9, {{0.708, 0.292}, {0.170, 0.797}, {0.131, 0.046}, {0.3127, 0.3290}}},    // BT.2020
+    {11, {{0.680, 0.320}, {0.265, 0.690}, {0.150, 0.060}, {0.314, 0.351}}},     // DCI-P3
+    {12, {{0.680, 0.320}, {0.265, 0.690}, {0.150, 0.060}, {0.3127, 0.3290}}},   // Display P3
+    {22, {{0.630, 0.340}, {0.295, 0.605}, {0.155, 0.077}, {0.3127, 0.3290}}},   // EBU 3213
+};
+
+static void mat_mul(const double a[3][3], const double b[3][3], double out[3][3])
+{
+    double r[3][3];
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+    memcpy(out, r, sizeof(r));
+}
+
+static void mat_invert(const double m[3][3], double out[3][3])
+{
+    double r[3][3];
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            // Cofactors, transposed.
+            int i1 = (j + 1) % 3, i2 = (j + 2) % 3, j1 = (i + 1) % 3, j2 = (i + 2) % 3;
+            r[i][j] = m[i1][j1] * m[i2][j2] - m[i1][j2] * m[i2][j1];
+        }
+    }
+    double det = m[0][0] * r[0][0] + m[0][1] * r[1][0] + m[0][2] * r[2][0];
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++)
+            out[i][j] = r[i][j] / det;
+}
+
+static void xy_to_xyz(const double xy[2], double out[3])
+{
+    out[0] = xy[0] / xy[1];
+    out[1] = 1;
+    out[2] = (1 - xy[0] - xy[1]) / xy[1];
+}
+
+// Linear RGB to XYZ, adapted to D65 with the Bradford method if the white differs.
+static void rgb_to_xyz_d65(const double xy[4][2], double out[3][3])
+{
+    double p[3][3], inv[3][3], white[3], d65[3];
+    for (int c = 0; c < 3; c++) {
+        double v[3];
+        xy_to_xyz(xy[c], v);
+        for (int k = 0; k < 3; k++)
+            p[k][c] = v[k];
+    }
+    xy_to_xyz(xy[3], white);
+    mat_invert(p, inv);
+    for (int c = 0; c < 3; c++) {
+        double scale = inv[c][0] * white[0] + inv[c][1] * white[1] + inv[c][2] * white[2];
+        for (int k = 0; k < 3; k++)
+            out[k][c] = p[k][c] * scale;
+    }
+
+    xy_to_xyz((const double[2]){0.3127, 0.3290}, d65);
+    if (fabs(white[0] - d65[0]) < 1e-6 && fabs(white[2] - d65[2]) < 1e-6)
+        return;
+    static const double bradford[3][3] = {
+        {0.8951, 0.2664, -0.1614}, {-0.7502, 1.7135, 0.0367}, {0.0389, -0.0685, 1.0296},
+    };
+    double bradford_inv[3][3], adapt[3][3] = {{0}};
+    mat_invert(bradford, bradford_inv);
+    for (int k = 0; k < 3; k++) {
+        double from = 0, to = 0;
+        for (int j = 0; j < 3; j++) {
+            from += bradford[k][j] * white[j];
+            to += bradford[k][j] * d65[j];
+        }
+        adapt[k][k] = to / from;
+    }
+    mat_mul(adapt, bradford, adapt);
+    mat_mul(bradford_inv, adapt, adapt);
+    mat_mul(adapt, out, out);
+}
+
+// Sets up the conversion from the given primaries to BT.709, which RTX Video HDR
+// takes its input as. 2 = unspecified, taken as BT.709.
+static bool gamut_to_709(int code, EngineColor *color, char *err, size_t err_size)
+{
+    color->gamut = false;
+    if (code == 1 || code == 2)
+        return true;
+    for (size_t i = 0; i < sizeof(primaries_table) / sizeof(primaries_table[0]); i++) {
+        if (primaries_table[i].code != code)
+            continue;
+        double src[3][3], bt709[3][3], m[3][3];
+        rgb_to_xyz_d65(primaries_table[i].xy, src);
+        rgb_to_xyz_d65(primaries_table[0].xy, bt709);
+        mat_invert(bt709, bt709);
+        mat_mul(bt709, src, m);
+        for (int k = 0; k < 9; k++)
+            color->gamut_matrix[k] = m[k / 3][k % 3];
+        color->gamut = true;
+        return true;
+    }
+    snprintf(err, err_size, "RTX Video HDR does not support colour primaries %d", code);
+    return false;
+}
+
 // Reads the frame's colorimetry. mpv sets _ColorSpace/_ColorRange, VapourSynth's
-// own names are _Matrix and _Range (_ColorRange before R74).
+// own names are _Matrix and _Range (_ColorRange before R74). mpv does not pass the
+// primaries, so `primaries` gives them, and is -1 when they do not matter.
 static bool read_color(const VSMap *props, const VSVideoInfo *vi, const VSAPI *vsapi,
-                       EngineColor *color, char *err, size_t err_size)
+                       int primaries, EngineColor *color, char *err, size_t err_size)
 {
     int e, unset;
     int64_t matrix = vsapi->mapGetInt(props, "_Matrix", 0, &unset);
@@ -92,16 +209,35 @@ static bool read_color(const VSMap *props, const VSVideoInfo *vi, const VSAPI *v
         loc = 0;
     color->siting_x = loc & 1 ? 0.5f : 0;
     color->siting_y = loc < 2 ? 0.5f : loc < 4 ? 0 : 1;
-    return true;
+
+    if (primaries < 0) {
+        color->gamut = false;
+        return true;
+    }
+    int64_t prop = vsapi->mapGetInt(props, "_Primaries", 0, &e);
+    return gamut_to_709(e ? primaries : (int)prop, color, err, err_size);
+}
+
+// HDR10. mpv itself ignores these and takes the tags from a format filter.
+static void set_hdr_props(VSMap *props, const VSAPI *vsapi)
+{
+    vsapi->mapSetInt(props, "_Matrix", 9, maReplace);          // BT.2020 NCL
+    vsapi->mapSetInt(props, "_ColorSpace", 9, maReplace);
+    vsapi->mapSetInt(props, "_Primaries", 9, maReplace);       // BT.2020
+    vsapi->mapSetInt(props, "_Transfer", 16, maReplace);       // PQ
+    vsapi->mapSetInt(props, "_Range", 0, maReplace);           // limited
+    vsapi->mapSetInt(props, "_ColorRange", 1, maReplace);
 }
 
 // Automatic quality levels chosen so far. They are kept so that a seek or resize
 // neither repeats the measurement nor changes the picture. The output size is
-// left out because it has almost no influence on the speed.
+// left out because it has almost no influence on the speed of the upscaler, but
+// RTX Video HDR runs at the output size, so with HDR it counts.
 static struct {
-    int device, in_w, in_h;
+    int device, in_w, in_h, out_w, out_h;
     const Mode *mode;
     int pre[NUM_PRE];
+    bool hdr;
     double fps;
     int level;
 } auto_cache[MAX_AUTO_CACHE];
@@ -114,6 +250,9 @@ static int cached_level(const Filter *d)
     pthread_mutex_lock(&auto_lock);
     for (int i = 0; i < MAX_AUTO_CACHE; i++) {
         if (auto_cache[i].mode == d->mode && !memcmp(auto_cache[i].pre, d->cfg.pre, sizeof(d->cfg.pre)) &&
+            auto_cache[i].hdr == (d->cfg.hdr.peak > 0) &&
+            (!auto_cache[i].hdr || (auto_cache[i].out_w == d->cfg.out_w &&
+                                    auto_cache[i].out_h == d->cfg.out_h)) &&
             auto_cache[i].fps == d->fps &&
             auto_cache[i].device == d->cfg.device &&
             auto_cache[i].in_w == d->cfg.in_w && auto_cache[i].in_h == d->cfg.in_h)
@@ -131,8 +270,11 @@ static void cache_level(const Filter *d, int level)
     auto_cache[i].device = d->cfg.device;
     auto_cache[i].in_w = d->cfg.in_w;
     auto_cache[i].in_h = d->cfg.in_h;
+    auto_cache[i].out_w = d->cfg.out_w;
+    auto_cache[i].out_h = d->cfg.out_h;
     auto_cache[i].mode = d->mode;
     memcpy(auto_cache[i].pre, d->cfg.pre, sizeof(d->cfg.pre));
+    auto_cache[i].hdr = d->cfg.hdr.peak > 0;
     auto_cache[i].fps = d->fps;
     auto_cache[i].level = level;
     pthread_mutex_unlock(&auto_lock);
@@ -175,8 +317,8 @@ static void write_status(const Filter *d, int level)
     if (!d->engine) {
         fprintf(f, "error %s\n", d->error);
     } else {
-        fprintf(f, "ok %dx%d %dx%d %s %s\n", d->cfg.in_w, d->cfg.in_h, d->cfg.out_w,
-                d->cfg.out_h, d->mode->name, level_names[level]);
+        fprintf(f, "ok %dx%d %dx%d %s %s %d\n", d->cfg.in_w, d->cfg.in_h, d->cfg.out_w,
+                d->cfg.out_h, d->mode->name, level_names[level], d->cfg.hdr.peak);
     }
     fclose(f);
 }
@@ -218,7 +360,7 @@ static bool engine_ready(Filter *d)
     if (!d->started) {
         d->started = true;
         bool quick = engine_is_warm(&d->cfg) && (d->level >= 0 || cached_level(d) >= 0);
-        d->background = d->fallback && !quick &&
+        d->background = d->fallback && !d->wait && !quick &&
                         !pthread_create(&d->loader, NULL, loader_thread, d);
         if (!d->background) {
             pthread_mutex_unlock(&d->lock);
@@ -238,7 +380,11 @@ static const VSFrame *VS_CC get_frame(int n, int reason, void *instance, void **
 {
     Filter *d = instance;
     if (reason == arInitial) {
-        VSNode *source = engine_ready(d) ? d->node : d->fallback;
+        // If the engine failed with HDR, the fallback is shown, which is HDR too: on an
+        // error mpv would pass on the input instead, which is SDR but is tagged as HDR.
+        bool ready = engine_ready(d);
+        VSNode *source = ready && (d->engine || !d->cfg.hdr.peak || !d->fallback) ?
+                         d->node : d->fallback;
         *frame_data = source;
         vsapi->requestFrameFilter(n, source, ctx);
         return NULL;
@@ -252,12 +398,15 @@ static const VSFrame *VS_CC get_frame(int n, int reason, void *instance, void **
     size_t len = strlen(err);
     const VSFrame *src = vsapi->getFrameFilter(n, d->node, ctx);
     VSFrame *dst = vsapi->newVideoFrame(&d->vi.format, d->vi.width, d->vi.height, src, core);
+    if (d->cfg.hdr.peak)
+        set_hdr_props(vsapi->getFramePropertiesRW(dst), vsapi);
 
     EngineColor color;
     if (!d->engine)
         snprintf(err + len, sizeof(err) - len, "%s", d->error);
     bool ok = d->engine && read_color(vsapi->getFramePropertiesRO(src),
-                                      vsapi->getVideoInfo(d->node), vsapi, &color,
+                                      vsapi->getVideoInfo(d->node), vsapi,
+                                      d->cfg.hdr.peak ? d->primaries : -1, &color,
                                       err + len, sizeof(err) - len);
     if (ok) {
         EngineFrame f;
@@ -379,6 +528,37 @@ static void VS_CC create(const VSMap *in, VSMap *out, void *user, VSCore *core, 
         }
     }
 
+    static const struct {
+        const char *name;
+        int min, max, def;
+        size_t offset;
+    } hdr_args[] = {
+        {"hdr", 400, 2000, 0, offsetof(EngineHdr, peak)},
+        {"hdr_contrast", 0, 200, 100, offsetof(EngineHdr, contrast)},
+        {"hdr_saturation", 0, 200, 100, offsetof(EngineHdr, saturation)},
+        {"hdr_middle_gray", 10, 100, 50, offsetof(EngineHdr, middle_gray)},
+    };
+    for (size_t i = 0; i < sizeof(hdr_args) / sizeof(hdr_args[0]); i++) {
+        int *value = (int *)((char *)&cfg.hdr + hdr_args[i].offset);
+        *value = vsapi->mapGetIntSaturated(in, hdr_args[i].name, 0, &e);
+        if (e || (i == 0 && !*value)) {
+            *value = hdr_args[i].def;
+        } else if (*value < hdr_args[i].min || *value > hdr_args[i].max) {
+            snprintf(err + len, room, "%s must be between %d and %d%s", hdr_args[i].name,
+                     hdr_args[i].min, hdr_args[i].max, i == 0 ? ", or 0 for off" : "");
+            goto error;
+        }
+    }
+
+    d->wait = vsapi->mapGetInt(in, "wait", 0, &e) && !e;
+    d->primaries = vsapi->mapGetIntSaturated(in, "primaries", 0, &e);
+    if (e)
+        d->primaries = 2;
+    if (cfg.hdr.peak) {
+        EngineColor test;
+        if (!gamut_to_709(d->primaries, &test, err + len, room))
+            goto error;
+    }
     d->fallback = vsapi->mapGetNode(in, "fallback", 0, &e);
     if (d->fallback) {
         const VSVideoInfo *fvi = vsapi->getVideoInfo(d->fallback);
@@ -394,7 +574,9 @@ static void VS_CC create(const VSMap *in, VSMap *out, void *user, VSCore *core, 
 
     d->cfg = cfg;
     d->mode = mode;
-    d->level = level;
+    // Without upscaling the level makes no difference: nothing to measure, and one
+    // engine for all of them.
+    d->level = engine_upscales(&cfg) ? level : 3;
     d->fps = vsapi->mapGetFloat(in, "fps", 0, &e);
     d->libdir = strdup(vsapi->mapGetData(in, "libdir", 0, NULL));
     const char *status_file = vsapi->mapGetData(in, "status_file", 0, &e);
@@ -425,6 +607,8 @@ VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin *plugin, const VSPLUGINAPI
     vspapi->registerFunction("Upscale",
                              "clip:vnode;width:int;height:int;libdir:data;mode:data:opt;"
                              "quality:data:opt;strength:float:opt;denoise:data:opt;deblur:data:opt;fps:float:opt;device:int:opt;"
-                             "status_file:data:opt;fallback:vnode:opt;",
+                             "hdr:int:opt;hdr_contrast:int:opt;hdr_saturation:int:opt;"
+                             "hdr_middle_gray:int:opt;primaries:int:opt;"
+                             "status_file:data:opt;fallback:vnode:opt;wait:int:opt;",
                              "clip:vnode;", create, NULL, plugin);
 }

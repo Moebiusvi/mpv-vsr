@@ -15,4 +15,6 @@ typedef struct {
     float y_off, y_scale;           // code value <-> [0, 1] luma
     float c_off, c_scale;           // code value <-> [-0.5, 0.5] chroma
     float kr, kb;                   // luma coefficients of the YUV matrix
+    int gamut;                      // 1 = convert the RGB with `gamut_matrix`
+    float gamut_matrix[9];          // linear light, row-major
 } KernelParams;
