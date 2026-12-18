@@ -13,7 +13,8 @@ enum { PRE_DENOISE, PRE_DEBLUR, NUM_PRE };
 typedef struct {
     int device;
     int in_w, in_h, out_w, out_h;
-    int ssw, ssh;               // log2 chroma subsampling (input and output)
+    int ssw, ssh;               // log2 chroma subsampling of the input
+    int out_ssw, out_ssh;       // and of the output
     int in_bits, out_bits;      // 8..16
     int quality;                // NVIDIA quality level
     float strength;             // 0..1

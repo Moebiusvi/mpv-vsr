@@ -58,7 +58,6 @@ local MENU = {
 local NVIDIA_NAMES = {standard = "VSR", highbitrate = "HighBitrate", streaming = "Streaming"}
 local STRENGTHS = {0, 0.25, 0.5, 0.75, 1}
 local MAX_SIZE = 8192       -- output width and height
-local TOLERANCE = 4         -- ignore size changes up to this many pixels
 local END_MARGIN = 2        -- seconds; see refresh_near_end()
 local SETTLE_TIME = 0.25    -- wait for window resizing to finish
 
@@ -85,10 +84,6 @@ end
 
 local status_file = utils.join_path(os.getenv("XDG_RUNTIME_DIR") or "/tmp",
                                     "mpv-vsr-" .. utils.getpid())
-
-local function even(x)
-    return math.floor(x / 2 + 0.5) * 2
-end
 
 -- Returns the wanted filter settings, or nil and the reason for having none.
 local function wanted()
@@ -132,21 +127,22 @@ local function wanted()
     if (p.rotate or 0) % 180 == 90 then
         show_w, show_h = show_h, show_w
     end
-    -- Non-square pixels stay non-square, so one factor serves both directions.
+    -- The output must cover exactly the pixels the video is shown on. Otherwise mpv
+    -- resamples it once more, which blurs and shifts everything VSR made.
     local scale = math.min(show_h / h, MAX_SIZE / w, MAX_SIZE / h)
     if scale < o.min_scale then
         return nil, "not needed at this size"
     end
-    local out_w, out_h = even(w * scale), even(h * scale)
-    local par = p.par or 0      -- 0 if the file does not say
-    if (par == 0 or par == 1) and math.abs(show_w - out_w) <= TOLERANCE then
-        out_w = even(show_w)    -- hit the window's pixels exactly
-    end
-    if applied and math.abs(applied.width - out_w) <= TOLERANCE
-        and math.abs(applied.height - out_h) <= TOLERANCE
-        and applied.in_w == p.w and applied.in_h == p.h
-    then
-        out_w, out_h = applied.width, applied.height
+    local out_w, out_h
+    -- 0 if the file does not say. mpv reports square pixels as 0.99976 or so.
+    local par = p.par or 0
+    if scale < show_h / h then
+        out_w, out_h = math.floor(w * scale + 0.5), math.floor(h * scale + 0.5)
+    elseif par == 0 or math.abs(par - 1) < 0.001 then
+        out_w, out_h = math.floor(show_w + 0.5), math.floor(show_h + 0.5)
+    else
+        -- Non-square pixels stay non-square, and mpv stretches the width.
+        out_w, out_h = math.floor(w * scale + 0.5), math.floor(show_h + 0.5)
     end
 
     local fps = mp.get_property_number("container-fps", 0)

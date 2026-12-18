@@ -62,6 +62,11 @@ The modes are NVIDIA's, and mpv shows their names:
   used instead.
 - *bicubic* is plain upscaling without AI, to compare with.
 
+For anime, *streaming* at a high strength usually looks best: flat areas stay clean
+and lines get crisp. *standard* and *highbitrate* turn the grain and dithering of
+anime releases into a fine texture that changes from frame to frame (about twice as
+much frame-to-frame change as mpv's scaler in a 1080p → 2160p test).
+
 Denoise and deblur are extra passes that work with every mode, denoise first. Denoise also
 smooths away some real texture, and deblur makes noise and artifacts stronger.
 
@@ -139,10 +144,13 @@ mpv uses about 0.6 to 1 GB more video memory than without VSR.
 
 ## How it works
 
-`mpv/vsr.lua` works out the size at which the video is displayed and inserts
-`mpv/vsr.vpy` with it. The plugin (`src/`) uploads each frame, converts it to 10-bit
-RGB in a CUDA kernel, runs the VFX SDK's `VideoSuperRes` effect (once more each for denoise and deblur), and converts the
-result back to the matrix, range and chroma siting of the source.
+`mpv/vsr.lua` works out the exact pixel size at which the video is displayed and
+inserts `mpv/vsr.vpy` with it, so that mpv shows the result 1:1 without scaling it
+again. The plugin (`src/`) uploads each frame, converts it to 10-bit RGB in a CUDA
+kernel, runs the VFX SDK's `VideoSuperRes` effect (once more each for denoise and
+deblur), and converts the result to 10-bit 4:4:4 YUV in the matrix and range of the
+source. Full-resolution chroma keeps the colour detail of the upscaled picture and
+allows odd sizes.
 
 Loading the model takes about 350 ms. This happens in the background while plain
 bicubic frames are shown, and the model is then kept for the life of the mpv process,

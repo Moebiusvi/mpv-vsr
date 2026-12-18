@@ -266,9 +266,10 @@ error:
 static void plane_size(const EngineConfig *c, bool out, int plane, size_t *bytes, size_t *rows)
 {
     int w = out ? c->out_w : c->in_w, h = out ? c->out_h : c->in_h;
+    int ssw = out ? c->out_ssw : c->ssw, ssh = out ? c->out_ssh : c->ssh;
     if (plane) {
-        w = (w + (1 << c->ssw) - 1) >> c->ssw;
-        h = (h + (1 << c->ssh) - 1) >> c->ssh;
+        w = (w + (1 << ssw) - 1) >> ssw;
+        h = (h + (1 << ssh) - 1) >> ssh;
     }
     *bytes = (size_t)w * ((out ? c->out_bits : c->in_bits) > 8 ? 2 : 1);
     *rows = h;
@@ -492,7 +493,8 @@ static bool same_config(const EngineConfig *a, const EngineConfig *b)
 {
     return a->device == b->device && a->in_w == b->in_w && a->in_h == b->in_h &&
            a->out_w == b->out_w && a->out_h == b->out_h && a->ssw == b->ssw &&
-           a->ssh == b->ssh && a->in_bits == b->in_bits && a->out_bits == b->out_bits &&
+           a->ssh == b->ssh && a->out_ssw == b->out_ssw && a->out_ssh == b->out_ssh &&
+           a->in_bits == b->in_bits && a->out_bits == b->out_bits &&
            a->quality == b->quality && a->strength == b->strength &&
            !memcmp(a->pre, b->pre, sizeof(a->pre));
 }
@@ -572,16 +574,17 @@ static KernelParams kernel_params(const Engine *e, bool out, const EngineColor *
     const EngineConfig *c = &e->cfg;
     const NvCVImage *rgb = out ? &e->rgb_out : &e->rgb_in;
     int bits = out ? c->out_bits : c->in_bits;
+    int ssw = out ? c->out_ssw : c->ssw, ssh = out ? c->out_ssh : c->ssh;
     float max = (1 << bits) - 1, unit = 1 << (bits - 8);
     KernelParams p = {
         .rgb = (CUdeviceptr)rgb->pixels,
         .rgb_pitch = rgb->pitch,
         .w = rgb->width,
         .h = rgb->height,
-        .cw = (rgb->width + (1 << c->ssw) - 1) >> c->ssw,
-        .ch = (rgb->height + (1 << c->ssh) - 1) >> c->ssh,
-        .ssw = c->ssw,
-        .ssh = c->ssh,
+        .cw = (rgb->width + (1 << ssw) - 1) >> ssw,
+        .ch = (rgb->height + (1 << ssh) - 1) >> ssh,
+        .ssw = ssw,
+        .ssh = ssh,
         .wide = bits > 8,
         .maxval = max,
         .siting_x = color->siting_x,

@@ -17,6 +17,6 @@ if crop:
     clip = clip.std.CropAbs(left=x, top=y, width=w, height=h)
 if not wait:
     # Shown for the moment it takes to load the model, instead of stalling.
-    fmt = clip.format.replace(bits_per_sample=10)
+    fmt = clip.format.replace(bits_per_sample=10, subsampling_w=0, subsampling_h=0)
     args["fallback"] = clip.resize.Bicubic(args["width"], args["height"], format=fmt.id)
 vs.core.rtxvsr.Upscale(clip, libdir=directory + "/lib", **args).set_output()

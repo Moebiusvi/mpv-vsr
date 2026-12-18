@@ -93,11 +93,17 @@ again = upscale(clip, 1280, 768, mode="streaming", quality="ultra", denoise="med
 check("denoise and deblur change the picture, repeatably",
       first != plain and digest(again.get_frame(7)) == first)
 
-for args, what in (((320, 200), "downscaling"), ((1281, 768), "odd output width")):
-    try:
-        upscale(clip, *args)
-        check(what + " is refused", False)
-    except vs.Error:
-        check(what + " is refused", True)
+try:
+    upscale(clip, 320, 200)
+    check("downscaling is refused", False)
+except vs.Error:
+    check("downscaling is refused", True)
+
+# The output is shown at its exact size, so odd sizes must work, with full chroma.
+odd = upscale(clip, 1281, 769)
+frame = odd.get_frame(0)
+check("odd output size gives 4:4:4", (frame.width, frame.height) == (1281, 769) and
+      odd.format.subsampling_w == 0 and odd.format.subsampling_h == 0 and
+      np.asarray(frame[1]).shape == (769, 1281))
 
 sys.exit(failures > 0)

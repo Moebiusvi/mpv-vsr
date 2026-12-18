@@ -322,6 +322,10 @@ static void VS_CC create(const VSMap *in, VSMap *out, void *user, VSCore *core, 
         .out_h = vsapi->mapGetIntSaturated(in, "height", 0, NULL),
         .ssw = f->subSamplingW,
         .ssh = f->subSamplingH,
+        // The output is shown at its exact size, so chroma at full resolution keeps
+        // the colour detail of the upscaled picture, and allows odd sizes.
+        .out_ssw = 0,
+        .out_ssh = 0,
         .in_bits = f->bitsPerSample,
         .out_bits = 10,
         .strength = vsapi->mapGetFloatSaturated(in, "strength", 0, &e),
@@ -331,11 +335,6 @@ static void VS_CC create(const VSMap *in, VSMap *out, void *user, VSCore *core, 
     if (cfg.out_w < cfg.in_w || cfg.out_h < cfg.in_h) {
         snprintf(err + len, room, "cannot downscale (%dx%d to %dx%d)",
                  cfg.in_w, cfg.in_h, cfg.out_w, cfg.out_h);
-        goto error;
-    }
-    if (cfg.out_w % (1 << cfg.ssw) || cfg.out_h % (1 << cfg.ssh)) {
-        snprintf(err + len, room, "output size %dx%d does not fit the chroma subsampling",
-                 cfg.out_w, cfg.out_h);
         goto error;
     }
     if (!(cfg.strength >= 0 && cfg.strength <= 1)) {
@@ -386,7 +385,7 @@ static void VS_CC create(const VSMap *in, VSMap *out, void *user, VSCore *core, 
         if (fvi->width != cfg.out_w || fvi->height != cfg.out_h ||
             fvi->format.colorFamily != cfYUV || fvi->format.sampleType != stInteger ||
             fvi->format.bitsPerSample != cfg.out_bits ||
-            fvi->format.subSamplingW != cfg.ssw || fvi->format.subSamplingH != cfg.ssh)
+            fvi->format.subSamplingW != cfg.out_ssw || fvi->format.subSamplingH != cfg.out_ssh)
         {
             snprintf(err + len, room, "fallback must have the format and size of the output");
             goto error;
@@ -406,7 +405,7 @@ static void VS_CC create(const VSMap *in, VSMap *out, void *user, VSCore *core, 
     d->vi = *vi;
     d->vi.width = cfg.out_w;
     d->vi.height = cfg.out_h;
-    vsapi->queryVideoFormat(&d->vi.format, cfYUV, stInteger, cfg.out_bits, cfg.ssw, cfg.ssh, core);
+    vsapi->queryVideoFormat(&d->vi.format, cfYUV, stInteger, cfg.out_bits, cfg.out_ssw, cfg.out_ssh, core);
     VSFilterDependency deps[] = {{d->node, rpStrictSpatial}, {d->fallback, rpStrictSpatial}};
     vsapi->createVideoFilter(out, "Upscale", &d->vi, get_frame, filter_free, fmParallel,
                              deps, d->fallback ? 2 : 1, d, core);
